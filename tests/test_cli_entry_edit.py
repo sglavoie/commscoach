@@ -9,7 +9,7 @@ from contextlib import closing
 from unittest import mock
 
 from commscoach import db
-from commscoach.cli import entries as cli_entries
+from commscoach.cli import entries_edit as cli_entries
 
 from .cli_entry_case import EntryTestBase
 

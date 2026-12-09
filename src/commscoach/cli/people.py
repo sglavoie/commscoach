@@ -11,31 +11,29 @@ from typing import Any
 
 from .. import db
 from ..db.common import handle_key
-from . import prep, style
+from . import style
 from .common import (
-    command_prefix,
     confirm,
     edit_verb,
-    first_prose_line,
     format_stamp,
     handle_arg,
     non_negative_int,
     open_db,
-    plural,
     print_json,
     read_body_arg,
     read_body_or_raise,
-    truncate,
 )
 from .editor import compose_in_editor
-from .feedback import _format_feedback_human
-from .reviews_format import format_review_human
+from .people_format import (
+    _emit_people,
+    _emit_person,
+    _format_person_human,
+    _pretty_activity,
+    _resolve_existing_person,
+)
+from .people_show import cmd_person_show
 from .serializers import (
-    entry_to_dict,
-    feedback_to_dict,
-    goal_to_dict,
     person_to_dict,
-    review_to_dict,
 )
 
 _EDIT_NOTES = object()
@@ -230,105 +228,6 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     self_cmd.set_defaults(func=cmd_person_self)
 
 
-def _format_person_human(person: db.Person) -> str:
-    parts = [f"[{person.id}]", f"@{person.handle}"]
-    if person.name:
-        parts.append(f"name: {person.name}")
-    if person.is_self:
-        parts.append("(self)")
-    return " ".join(parts)
-
-
-def _emit_person(
-    args: argparse.Namespace,
-    person: db.Person,
-    *,
-    human_prefix: str | None = None,
-    note: db.PersonNote | None = None,
-    include_notes: bool = False,
-) -> None:
-    if args.json:
-        payload = person_to_dict(person)
-        if include_notes:
-            payload["notes"] = note.body if note is not None else None
-        print_json(payload)
-        return
-    line = _format_person_human(person)
-    if human_prefix:
-        print(f"{human_prefix} {line}")
-    else:
-        print(line)
-    if include_notes and note is not None:
-        print(f"\nNotes:\n{note.body}")
-
-
-def _emit_people(args: argparse.Namespace, people: tuple[db.Person, ...]) -> None:
-    if args.json:
-        print_json([person_to_dict(p) for p in people])
-        return
-    if not people:
-        print("(no people)")
-        return
-    if style.pretty():
-        handle_w = max(len(p.handle) for p in people) + 1
-        for person in people:
-            row = (
-                f"  {style.ident(str(person.id).rjust(3))}  "
-                f"{style.pad(style.handle(person.handle), handle_w + 1)} "
-                + (person.name or "")
-                + (style.muted("  (you)") if person.is_self else "")
-            )
-            print(row.rstrip())
-        return
-    for person in people:
-        print(_format_person_human(person))
-
-
-SPARK_WEEKS = 12
-
-
-def _pretty_activity(people, activity, times) -> list[str]:  # type: ignore[no-untyped-def]
-    """One row per person: handle, a 12-week sparkline, last talk, and their rhythm."""
-    from datetime import datetime
-
-    from . import insights
-
-    today = datetime.now().date()
-    handle_w = max(len(p.handle) for p in people) + 1
-    name_w = min(18, max((len(p.name or "") for p in people), default=0))
-    rows = []
-    for person in people:
-        summary = activity[person.id]
-        when = times.get(person.id, ())
-        cells = [style.pad(style.handle(person.handle), handle_w + 1)]
-        if name_w:
-            cells.append(style.pad(style.clip(person.name or "", name_w), name_w))
-        if person.is_self:
-            rows.append("  " + "  ".join(cells) + style.muted("  (you)"))
-            continue
-        cells.append(
-            style.paint(style.sparkline(insights.weekly_counts(when, today, SPARK_WEEKS)), "green")
-        )
-        last = summary.last_logged_interaction
-        cells.append(style.pad(style.short_when(last) if last else style.muted("never"), 10))
-        cells.append(style.pad(plural(summary.interaction_count, "talk"), 9))
-        beat = insights.rhythm(when)
-        detail = []
-        if beat is not None:
-            detail.append(style.warn("gone quiet") if beat.quiet else "usually " + beat.usual())
-        if summary.active_goal_count:
-            detail.append(style.warn("◎ ") + plural(summary.active_goal_count, "goal"))
-        rows.append("  " + "  ".join(cells) + "  " + style.muted(style.SEP).join(detail))
-    return [row.rstrip() for row in rows]
-
-
-def _resolve_existing_person(conn: Any, handle: str) -> db.Person:
-    person = db.get_person_by_handle(conn, handle)
-    if person is None:
-        raise db.PersonNotFoundError(handle)
-    return person
-
-
 def cmd_person_add(args: argparse.Namespace) -> int:
     with open_db(args) as conn:
         person = db.create_person(
@@ -338,188 +237,6 @@ def cmd_person_add(args: argparse.Namespace) -> int:
             is_self=args.is_self,
         )
     _emit_person(args, person, human_prefix="created")
-    return 0
-
-
-def cmd_person_show(args: argparse.Namespace) -> int:
-    if args.with_feedback and args.recent is None:
-        raise db.DBError("--with-feedback requires --recent N")
-    with open_db(args) as conn:
-        person = _resolve_existing_person(conn, args.handle)
-        note = db.get_person_note(conn, person.id)
-        briefing = (
-            prep.render(prep.gather(conn, person, note))
-            if args.person_command == "prep" and not args.json and style.pretty()
-            else None
-        )
-        reviews = (
-            db.list_reviews(
-                conn,
-                limit=args.reviews,
-                scope_kind="person",
-                person_handle=person.handle,
-            )
-            if args.reviews is not None
-            else ()
-        )
-        if args.recent is not None:
-            entries = db.search_entries(
-                conn,
-                person_handle=person.handle,
-                limit=args.recent,
-            )
-            goals = db.list_goals(
-                conn,
-                person_handle=person.handle,
-                include_general=getattr(args, "include_general_goals", False),
-            )
-            hidden_general = (
-                conn.execute(
-                    "SELECT COUNT(*) FROM goals WHERE status = 'active' AND person_id IS NULL"
-                ).fetchone()[0]
-                if args.person_command == "prep" and not args.include_general_goals
-                else 0
-            )
-            feedback = (
-                {entry.id: db.list_feedback(conn, entry.id) for entry in entries}
-                if args.with_feedback
-                else {}
-            )
-            coached = (
-                {entry_id for entry_id, notes in feedback.items() if notes}
-                if args.with_feedback
-                else db.feedback_entry_ids(conn, (e.id for e in entries))
-            )
-        details = (
-            prep.render_details(
-                conn,
-                person,
-                entries if args.recent is not None else (),
-                coached if args.recent is not None else set(),
-                reviews,
-                prefix=command_prefix(args),
-                has_note=note is not None,
-            )
-            if briefing is not None and not getattr(args, "brief", False)
-            else ""
-        )
-    if args.json:
-        payload = {
-            **person_to_dict(person),
-            "notes": note.body if note is not None else None,
-        }
-        if args.recent is not None:
-            payload["recent_entries"] = [
-                {
-                    **entry_to_dict(entry),
-                    "has_feedback": entry.id in coached,
-                    **(
-                        {"feedback": [feedback_to_dict(note) for note in feedback[entry.id]]}
-                        if args.with_feedback
-                        else {}
-                    ),
-                }
-                for entry in entries
-            ]
-            payload["active_goals"] = [goal_to_dict(goal) for goal in goals]
-        if args.reviews is not None:
-            payload["recent_reviews"] = [review_to_dict(review) for review in reviews]
-        print_json(payload)
-        return 0
-    brief = getattr(args, "brief", False)
-    command = command_prefix(args)
-    if briefing is not None:
-        print(briefing)
-        if brief:
-            full = shlex.join([*command, "person", "prep", person.handle])
-            print(style.muted(f"\nEverything: {full}"))
-            return 0
-        print(details)
-        return 0
-    _emit_person(args, person, note=note, include_notes=not brief)
-    if brief and note is not None:
-        print(f"\nNotes:\n{truncate(first_prose_line(note.body), width=180)}")
-        print(f"  Full notes: {shlex.join([*command, 'person', 'show', person.handle])}")
-    if args.recent is not None:
-        # Entry commands import ensure_people, so load their renderer at call time.
-        from .entries_format import emit_entries
-        from .goals import _emit_goals
-
-        if args.person_command == "prep":
-            print("\nActive goals:")
-            if brief:
-                from .goals import _format_goal_short
-
-                for goal in goals[:5]:
-                    label = truncate(" ".join(_format_goal_short(goal).split()), width=180)
-                    print(label + (" (general)" if goal.person is None else ""))
-                    if goal.detail is not None:
-                        print(f"  {truncate(first_prose_line(goal.detail), width=180)}")
-                    print(f"  Full goal: {shlex.join([*command, 'goal', 'show', str(goal.id)])}")
-                if not goals:
-                    print("(no goals)")
-                if len(goals) > 5:
-                    full = [
-                        *command,
-                        "person",
-                        "prep",
-                        person.handle,
-                        "--recent",
-                        "0",
-                        "--reviews",
-                        "0",
-                    ]
-                    if args.include_general_goals:
-                        full.append("--include-general-goals")
-                    print(f"  Showing 5 of {len(goals)} active goals.")
-                    print(f"  All goals: {shlex.join(full)}")
-            else:
-                _emit_goals(args, goals, with_detail=True)
-            if hidden_general:
-                full = [*command, "person", "prep", person.handle, "--include-general-goals"]
-                print(f"  {plural(hidden_general, 'general goal')} not shown: {shlex.join(full)}")
-        print("\nRecent interactions:")
-        if args.with_feedback and entries:
-            for index, entry in enumerate(entries):
-                if index:
-                    print()
-                emit_entries(args, (entry,), coached)
-                print("Feedback:")
-                if brief:
-                    print(
-                        "\n".join(
-                            f"  Feedback [{note.id}]: {truncate(first_prose_line(note.body), width=180)}"
-                            for note in feedback[entry.id][-1:]
-                        )
-                        or "  (no feedback)"
-                    )
-                    if len(feedback[entry.id]) > 1:
-                        print(f"  Showing latest of {len(feedback[entry.id])} feedback notes.")
-                    full = shlex.join([*command, "entry", "show", str(entry.id), "--with-feedback"])
-                    print(f"  Full interaction: {full}")
-                else:
-                    print(
-                        "\n\n".join(_format_feedback_human(note) for note in feedback[entry.id])
-                        or "(no feedback)"
-                    )
-        else:
-            emit_entries(args, entries, coached)
-        if args.person_command != "prep":
-            print("\nActive goals:")
-            _emit_goals(args, goals)
-    if args.reviews is not None:
-        print("\nRecent reviews:")
-        if brief:
-            print(
-                "\n".join(
-                    f"  Review [{review.id}]: {truncate(first_prose_line(review.body), width=180)}\n"
-                    f"  Full review: {shlex.join([*command, 'review', 'show', str(review.id)])}"
-                    for review in reviews
-                )
-                or "(no reviews)"
-            )
-        else:
-            print("\n\n".join(format_review_human(review) for review in reviews) or "(no reviews)")
     return 0
 
 

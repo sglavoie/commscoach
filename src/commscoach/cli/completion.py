@@ -25,27 +25,26 @@ candidates.
 from __future__ import annotations
 
 import argparse
-import sqlite3
 import sys
 from collections.abc import Sequence
-from contextlib import closing
-from pathlib import Path
-from urllib.parse import quote
 
-from .. import db, paths
-from .common import first_prose_line, truncate
+from .common import truncate
+from .completion_db import (
+    DESCRIPTION_WIDTH,
+    ENTRY,
+    FEEDBACK,
+    GOAL,
+    HANDLE,
+    REVIEW,
+    TAG,
+    query,
+)
+from .completion_scripts import CALLBACK, FILES_DIRECTIVE, script_for
 
-CALLBACK = "__complete"
+__all__ = ["CALLBACK", "FILES_DIRECTIVE", "script_for"]
+
 SHELLS = ("bash", "zsh", "fish")
-# Printed alone to ask the shell for its own file-name completion.
-FILES_DIRECTIVE = "__commscoach_files__"
 
-HANDLE = "handle"
-TAG = "tag"
-ENTRY = "entry"
-GOAL = "goal"
-FEEDBACK = "feedback"
-REVIEW = "review"
 PATH = "path"
 
 _KIND_ATTR = "completion_kind"
@@ -61,8 +60,6 @@ _KIND_BY_METAVAR = {
 }
 # Kinds whose values may be typed as a comma-separated list (``--tag a,b``).
 _LISTABLE = {HANDLE, TAG}
-_ID_LIMIT = 50
-_DESCRIPTION_WIDTH = 60
 
 
 def complete_as(action: argparse.Action, kind: str | None) -> argparse.Action:
@@ -99,89 +96,6 @@ def register(subparsers: argparse._SubParsersAction) -> None:
 def cmd_completion(args: argparse.Namespace) -> int:
     sys.stdout.write(script_for(args.shell))
     return 0
-
-
-def script_for(shell: str, prog: str = "commscoach") -> str:
-    """Return the completion script for ``shell``."""
-    template = {"bash": _BASH, "zsh": _ZSH, "fish": _FISH}[shell]
-    return (
-        template.replace("@PROG@", prog)
-        .replace("@FUNC@", "_" + prog.replace("-", "_"))
-        .replace("@CALLBACK@", CALLBACK)
-        .replace("@FILES@", FILES_DIRECTIVE)
-    )
-
-
-_BASH = r"""# bash completion for @PROG@
-# Load with: eval "$(@PROG@ completion bash)"
-@FUNC@_complete() {
-    local cur="${COMP_WORDS[COMP_CWORD]}"
-    local IFS=$'\n'
-    local -a lines
-    lines=($(command @PROG@ @CALLBACK@ -- "${COMP_WORDS[@]:1:COMP_CWORD}" 2>/dev/null))
-    if [[ "${lines[0]}" == "@FILES@" ]]; then
-        [[ "$cur" == "=" ]] && cur=""
-        compopt -o filenames 2>/dev/null
-        COMPREPLY=($(compgen -f -- "$cur"))
-        return 0
-    fi
-    COMPREPLY=("${lines[@]%%$'\t'*}")
-    # bash splits "--opt=value" at "="; keep the "=" the completion replaces.
-    if [[ "$cur" == "=" ]]; then
-        COMPREPLY=("${COMPREPLY[@]/#/=}")
-    fi
-    return 0
-}
-complete -F @FUNC@_complete @PROG@
-"""
-
-_ZSH = r"""#compdef @PROG@
-# zsh completion for @PROG@
-# Load with: eval "$(@PROG@ completion zsh)" after compinit, or save this
-# output as _@PROG@ in a directory on $fpath.
-@FUNC@() {
-    local -a lines candidates
-    local line value
-    lines=("${(@f)$(command @PROG@ @CALLBACK@ -- "${(@)words[2,CURRENT]}" 2>/dev/null)}")
-    if [[ "${lines[1]}" == "@FILES@" ]]; then
-        _files
-        return
-    fi
-    for line in "${lines[@]}"; do
-        [[ -z "$line" ]] && continue
-        value="${line%%$'\t'*}"
-        value="${value//:/\\:}"
-        if [[ "$line" == *$'\t'* ]]; then
-            candidates+=("${value}:${line#*$'\t'}")
-        else
-            candidates+=("$value")
-        fi
-    done
-    (( ${#candidates} )) && _describe -t values '@PROG@' candidates
-}
-if [[ "${funcstack[1]}" == "@FUNC@" ]]; then
-    @FUNC@ "$@"
-else
-    compdef @FUNC@ @PROG@
-fi
-"""
-
-_FISH = r"""# fish completion for @PROG@
-# Load with: @PROG@ completion fish | source
-# or save it as ~/.config/fish/completions/@PROG@.fish
-function __@PROG@_complete
-    set -l words (commandline -opc)
-    set -e words[1]
-    set -l current (commandline -ct)
-    set -l lines (command @PROG@ @CALLBACK@ -- $words $current 2>/dev/null)
-    if test "$lines[1]" = "@FILES@"
-        __fish_complete_path $current
-        return
-    end
-    printf '%s\n' $lines
-end
-complete -c @PROG@ -f -a '(__@PROG@_complete)'
-"""
 
 
 # --------------------------------------------------------------------------
@@ -375,7 +289,7 @@ def _options(state: _State, partial: str) -> list[str]:
 def _line(value: str, description: str | None) -> str:
     """Join a candidate and its one-line description with a tab."""
     text = " ".join((description or "").split())
-    return f"{value}\t{truncate(text, width=_DESCRIPTION_WIDTH)}" if text else value
+    return f"{value}\t{truncate(text, width=DESCRIPTION_WIDTH)}" if text else value
 
 
 def _help_line(value: str, help_text: str | None) -> str:
@@ -415,132 +329,5 @@ def _values(action: argparse.Action, partial: str, state: _State) -> list[str]:
     return lines
 
 
-# --------------------------------------------------------------------------
-# Read-only database access
-
-
 def _query(kind: str, partial: str, state: _State) -> list[tuple[str, str | None]]:
-    conn = _open_read_only(state.db_arg)
-    if conn is None:
-        return []
-    with closing(conn):
-        try:
-            return _QUERIES[kind](conn, partial)
-        except (sqlite3.Error, KeyError):
-            return []
-
-
-def _open_read_only(db_arg: str | None) -> sqlite3.Connection | None:
-    try:
-        db_path = paths.resolve_db_path(db_arg or None)
-    except Exception:  # e.g. the legacy-iCloud refusal: offer static candidates only
-        return None
-    try:
-        if not db_path.is_file():
-            return None
-        uri = f"file:{quote(str(Path(db_path).resolve()), safe='/')}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=0.5)
-    except (OSError, sqlite3.Error):
-        return None
-    try:
-        row = conn.execute("SELECT value FROM _meta WHERE key = 'schema_version'").fetchone()
-    except sqlite3.Error:
-        row = None
-    if row is None or str(row[0]) != str(db.SCHEMA_VERSION):
-        conn.close()
-        return None
-    return conn
-
-
-def _like_prefix(partial: str) -> str:
-    escaped = partial.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return escaped + "%"
-
-
-def _query_handles(conn: sqlite3.Connection, partial: str) -> list[tuple[str, str | None]]:
-    rows = conn.execute(
-        "SELECT handle, name, is_self FROM people"
-        " WHERE handle LIKE ? ESCAPE '\\' ORDER BY is_self DESC, handle",
-        (_like_prefix(partial),),
-    ).fetchall()
-    return [
-        (handle, " ".join(filter(None, [name, "(self)" if is_self else None])) or None)
-        for handle, name, is_self in rows
-        if "," not in handle and not any(ch.isspace() for ch in handle)
-    ]
-
-
-def _query_tags(conn: sqlite3.Connection, partial: str) -> list[tuple[str, str | None]]:
-    rows = conn.execute(
-        "SELECT t.name, COUNT(et.entry_id) FROM tags t"
-        " LEFT JOIN entry_tags et ON et.tag_id = t.id"
-        " WHERE t.name LIKE ? ESCAPE '\\' GROUP BY t.id ORDER BY t.name",
-        (_like_prefix(partial),),
-    ).fetchall()
-    return [
-        (name, f"{count} {'entry' if count == 1 else 'entries'}")
-        for name, count in rows
-        if "," not in name and not any(ch.isspace() for ch in name)
-    ]
-
-
-def _id_rows(conn: sqlite3.Connection, sql: str, partial: str) -> list[tuple]:
-    if partial and not partial.isdigit():
-        return []
-    return conn.execute(sql, (_like_prefix(partial), _ID_LIMIT)).fetchall()
-
-
-def _excerpt(body: str) -> str:
-    return truncate(first_prose_line(body or ""), width=_DESCRIPTION_WIDTH)
-
-
-def _query_entries(conn: sqlite3.Connection, partial: str) -> list[tuple[str, str | None]]:
-    rows = _id_rows(
-        conn,
-        "SELECT id, substr(body, 1, 400), substr(coalesce(occurred_at, created_at), 1, 10)"
-        " FROM entries WHERE CAST(id AS TEXT) LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT ?",
-        partial,
-    )
-    return [(str(row_id), f"{day} {_excerpt(body)}") for row_id, body, day in rows]
-
-
-def _query_goals(conn: sqlite3.Connection, partial: str) -> list[tuple[str, str | None]]:
-    rows = _id_rows(
-        conn,
-        "SELECT id, title, status FROM goals"
-        " WHERE CAST(id AS TEXT) LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT ?",
-        partial,
-    )
-    return [
-        (str(row_id), f"[{status}] {truncate(title, width=50)}") for row_id, title, status in rows
-    ]
-
-
-def _query_feedback(conn: sqlite3.Connection, partial: str) -> list[tuple[str, str | None]]:
-    rows = _id_rows(
-        conn,
-        "SELECT id, entry_id, substr(body, 1, 400) FROM feedback"
-        " WHERE CAST(id AS TEXT) LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT ?",
-        partial,
-    )
-    return [(str(row_id), f"entry {entry_id}: {_excerpt(body)}") for row_id, entry_id, body in rows]
-
-
-def _query_reviews(conn: sqlite3.Connection, partial: str) -> list[tuple[str, str | None]]:
-    rows = _id_rows(
-        conn,
-        "SELECT id, scope_kind, substr(body, 1, 400) FROM reviews"
-        " WHERE CAST(id AS TEXT) LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT ?",
-        partial,
-    )
-    return [(str(row_id), f"[{scope}] {_excerpt(body)}") for row_id, scope, body in rows]
-
-
-_QUERIES = {
-    HANDLE: _query_handles,
-    TAG: _query_tags,
-    ENTRY: _query_entries,
-    GOAL: _query_goals,
-    FEEDBACK: _query_feedback,
-    REVIEW: _query_reviews,
-}
+    return query(kind, partial, state.db_arg)
