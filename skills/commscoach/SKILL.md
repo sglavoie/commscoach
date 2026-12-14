@@ -1,6 +1,6 @@
 ---
 name: commscoach
-description: Coach a logged commscoach entry, synthesize and persist a review scoped to the latest entries, one person, one tag, or a date range, prepare for a conversation with someone, find past advice, correct stored feedback and reviews on request, find the uncoached backlog, or report stored communication stats. Fetches CLI context, produces actionable Markdown, and closes the coaching loop through the CLI.
+description: Coach a logged commscoach entry, synthesize and persist a review scoped to the latest entries, one person, one tag, or a date range, prepare for a conversation with someone, rehearse a difficult conversation by role-playing the other person, find past advice, correct stored feedback and reviews on request, find the uncoached backlog, or report stored communication stats. Fetches CLI context, produces actionable Markdown, and closes the coaching loop through the CLI.
 allowed-tools: Bash(commscoach:*), Read
 disable-model-invocation: true
 ---
@@ -15,7 +15,8 @@ Choose the flow that matches the request:
 - **Stored review flow**: the user asks for a broader review, such as "review recent comms", "review my recent communication", or "make a communication review". Do not require an entry ID for this flow. The request may also name a person, a tag, or a time window ("how am I doing with @alice?", "how is my conflict tag trending?", "how did last quarter go?"); that selection is the review's **scope** and it must be carried through both the context fetch and the stored record.
 - **Coaching backlog flow**: the user asks to catch up on entries that have not received feedback.
 - **Stats flow**: the user asks "how am I doing?" or requests activity, coaching-coverage, goal, or cadence numbers.
-- **Conversation prep and lookup flow**: the user asks to prepare for an upcoming conversation ("prep me for my 1:1 with John") or to find past advice ("what did I learn about leading with the ask?"). Read-only: never store feedback or a review in this flow.
+- **Conversation prep and lookup flow**: the user asks to prepare for an upcoming conversation ("prep me for my 1:1 with John") or to find past advice ("what did I learn about leading with the ask?"). Produce a brief; do not start a role-play unless the user asks for one. Read-only: never store feedback or a review in this flow.
+- **Conversation rehearsal flow**: the user asks to rehearse, practice, or role-play a conversation (`/commscoach rehearse @jdoe "Ask for a raise"`, "let me practice asking John for a raise", "play Alice while I push back on the deadline"). Read-only, like prep: never store anything in this flow.
 - **Correction flow**: the user explicitly asks to fix, reword, or delete a specific stored feedback note or review. Only enter this flow on an explicit request naming a stored record; never on the skill's own initiative and never as cleanup inside another flow.
 
 ## Step 1: Confirm `commscoach` is available
@@ -321,6 +322,45 @@ commscoach --json goal search --query "lead with the ask"
 ```
 
 These are literal substring searches that ignore case and accents. Add `--person HANDLE` to narrow feedback searches to entries with that person. For review searches, `--person` only matches reviews *scoped* to that person; drop it when looking for any review that covered their entries. If nothing matches, try a shorter or different phrase once before reporting that nothing was found.
+
+## Conversation Rehearsal Flow
+
+The user practices a real conversation against you playing the other person, then gets a debrief. This flow only reads: never run `entry add`, `feedback add`, `review add`, `goal add`, `goal close`, or any other command that writes, and do not offer to log the rehearsal. It is practice, not an interaction. If the user afterwards asks to log or coach the real conversation, switch to the matching flow.
+
+### Step P1: Set the scene
+
+Resolve the person as in the prep flow (`commscoach --json person list --query "John"` when given a name; ask which person if several match), then fetch:
+
+```bash
+commscoach --json person prep jdoe --include-general-goals
+```
+
+Read it for: how this person tends to respond (private `notes`, `recent_entries` and their `feedback`), relationship context from `recent_reviews`, and the `active_goals` the user is practicing. Pick the one or two goals that bear on this scenario; they are what the debrief will check.
+
+Then reply with a short scene card, at most five lines: who you will play and what you will draw on, the goal(s) you will watch for, and a one-line reminder that this is one plausible version of the person, not a prediction. Ask only for missing details that change how the person would respond (for example the setting, or what the user wants out of it) and only if the scenario does not already make them clear. If the user gave no handle, or the person has little or no history, say so in one line and work from the scenario the user described; ask at most one question about the person's likely stance.
+
+End the scene card by handing the user the first line ("You open: go ahead when you're ready."). Unless the scenario says the other person opens, the user speaks first.
+
+### Step P2: Play the other person
+
+- One turn per reply, then stop and wait. Never write the user's lines, never script several exchanges ahead, and never answer for them.
+- Reply in character, in plain speech, a few sentences at most, as the person would actually say it. Mark the role once at the start (`**Jordan:**`) and nothing else: no stage directions about the user's performance, no hints, no asides.
+- React to what the user actually said. If they bury the ask, ask what they want ("What change are you hoping for?"). If they are vague, ask for specifics. If they are clear and reasonable, let that land. Introduce realistic pushback (budget, timing, competing priorities, a past incident from the notes) when it fits the person and the moment, not on every turn, and ease off when the user handles it well.
+- Keep private coaching data out of the character's mouth: the person does not know the user's goals, feedback, reviews, or private notes about them. Use notes only to shape how they behave.
+- Save all coaching for the debrief, even when the user stumbles, so they get a chance to recover on their own. If the user steps out of the scene to ask a question ("is that too blunt?"), answer briefly out of character, then return to the scene with the same turn.
+
+The rehearsal ends when the user asks for the debrief ("debrief", "how did I do?", "stop"), or when the exchange reaches a natural close (agreement, a clear next step, or a stalemate). At a natural close, give the person's closing line, then move on to the debrief in the same reply.
+
+### Step P3: Debrief
+
+Step out of character with a clear marker (`---` then `## Debrief`), and keep it short:
+
+- **What worked**: one or two moments, quoting the user's own words.
+- **What to sharpen**: one or two moments, quoting the user's words and saying what the other person heard.
+- **Goals**: for each goal named in the scene card, how the user applied it, with a quote. Say "not tested" when the conversation never called for it. This is commentary only; never store a goal check.
+- **Try this line**: one stronger line, written in the user's voice, for the moment that mattered most.
+
+Close by offering to replay the trickiest moment ("Want to replay from when Jordan asked about budget?"). On a replay, restate the other person's line from that point and continue from Step P2.
 
 ## Correcting stored coaching
 

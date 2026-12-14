@@ -195,6 +195,18 @@ commscoach context 42 --goal-limit 20
 
 The skill is [scope](reference.md#review-scopes)-aware. It derives the scope from how you ask — "how am I doing with @alice?" becomes `--person alice`, "how is my conflict tag trending?" becomes `--tag conflict`, "how did last quarter go?" becomes a `--since`/`--until` range — and passes the same axis flags to `review add` that it passed to `review context`, so the stored review records the slice it was generated from. It reports the stored scope back to you. A scope that matches nothing is reported as an answer rather than stored as an empty review.
 
+### Rehearsing a conversation
+
+Ask the skill to rehearse when you want to practice a difficult conversation rather than read a brief:
+
+```text
+/commscoach rehearse @jdoe "Ask for a raise"
+```
+
+The skill fetches `commscoach --json person prep jdoe --include-general-goals`, sets the scene in a few lines (who it will play, which goals it will watch for), and asks only for details it is missing. It then plays the other person one turn at a time and waits for your reply, reacting to what you actually say and pushing back where that person plausibly would. It is one plausible version of them, not a prediction. Coaching waits until you say "debrief" or the exchange reaches a natural close; the debrief quotes your own lines, says how you applied the relevant goals, offers one stronger line to try, and offers to replay the tricky moment. With no handle or little history, it works from the scenario you describe.
+
+Rehearsal is read-only: it never logs the practice as an entry and never stores feedback, reviews, goals, or goal checks. A plain "prep me for my 1:1 with @jdoe" still produces a brief.
+
 The skill also runs [`feedback edit` / `feedback rm` / `review edit` / `review rm`](#correcting-stored-coaching), but only when you explicitly ask it to change or remove a named record — never as cleanup inside another flow. Because it runs non-interactively it has to pass `--yes`, so it asks for confirmation in the conversation before either `rm`.
 
 ### Coaching from the terminal
